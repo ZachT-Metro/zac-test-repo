@@ -1,0 +1,9 @@
+name: Jira doc sync
+on:
+  repository_dispatch:
+    types: [jira_doc_sync]
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo '${{ toJson(github.event.client_payload) }}'
