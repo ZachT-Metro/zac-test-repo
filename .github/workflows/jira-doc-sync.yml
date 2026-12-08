@@ -1,9 +1,114 @@
 name: Jira doc sync
+
 on:
   repository_dispatch:
     types: [jira_doc_sync]
+
+permissions:
+  contents: write
+
 jobs:
   sync:
     runs-on: ubuntu-latest
+    env:
+      ISSUE_KEY: ${{ github.event.client_payload.issue_key }}
+      DRIVE_URL: ${{ github.event.client_payload.drive_url }}
+      FILE_PATH: ${{ github.event.client_payload.path }}
+      BRANCH:    ${{ github.event.client_payload.branch }}
     steps:
-      - run: echo '${{ toJson(github.event.client_payload) }}'
+      - name: Show payload
+        run: |
+          echo "Issue:  $ISSUE_KEY"
+          echo "Drive:  $DRIVE_URL"
+          echo "Path:   $FILE_PATH"
+          echo "Branch: $BRANCH"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.client_payload.branch }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Google libraries
+        run: pip install google-api-python-client google-auth
+
+      - name: Download file from Google Drive
+        env:
+          GDRIVE_SA_KEY: ${{ secrets.GDRIVE_SA_KEY }}
+        run: |
+          python - <<'PY'
+          import io, json, os, re, sys
+          from google.oauth2 import service_account
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaIoBaseDownload
+
+          url  = os.environ["DRIVE_URL"]
+          path = os.environ["FILE_PATH"]
+          m = re.search(r"/d/([A-Za-z0-9_-]+)", url) or re.search(r"[?&]id=([A-Za-z0-9_-]+)", url)
+          if not m:
+              sys.exit(f"Could not find a file ID in Drive URL: {url}")
+          file_id = m.group(1)
+
+          creds = service_account.Credentials.from_service_account_info(
+              json.loads(os.environ["GDRIVE_SA_KEY"]),
+              scopes=["https://www.googleapis.com/auth/drive.readonly"])
+          drive = build("drive", "v3", credentials=creds)
+
+          meta = drive.files().get(fileId=file_id, fields="name,mimeType",
+                                   supportsAllDrives=True).execute()
+          print("Drive file:", meta["name"], "|", meta["mimeType"])
+
+          ext = os.path.splitext(path)[1].lower().lstrip(".")
+          export_types = {
+              "pdf":  "application/pdf",
+              "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+              "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+              "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+              "txt":  "text/plain",
+              "md":   "text/markdown",
+              "html": "text/html",
+              "csv":  "text/csv",
+          }
+
+          if meta["mimeType"].startswith("application/vnd.google-apps."):
+              if ext not in export_types:
+                  sys.exit(f"Can't export a Google file to .{ext}; use one of {list(export_types)}")
+              request = drive.files().export_media(fileId=file_id, mimeType=export_types[ext])
+          else:
+              request = drive.files().get_media(fileId=file_id, supportsAllDrives=True)
+
+          os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+          with io.FileIO(path, "wb") as fh:
+              dl = MediaIoBaseDownload(fh, request)
+              done = False
+              while not done:
+                  _, done = dl.next_chunk()
+          print("Saved to", path)
+          PY
+
+      - name: Commit and push
+        id: commit
+        run: |
+          git config user.name  "jira-doc-sync[bot]"
+          git config user.email "jira-doc-sync@users.noreply.github.com"
+          git add "$FILE_PATH"
+          if git diff --cached --quiet; then
+            echo "No changes - file already up to date."
+          else
+            git commit -m "$ISSUE_KEY: sync $FILE_PATH from Google Drive"
+            git push origin "HEAD:$BRANCH"
+          fi
+          echo "commit_url=${{ github.server_url }}/${{ github.repository }}/commit/$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Report back to Jira (fires Rule 2)
+        env:
+          JIRA_WEBHOOK_URL:   ${{ secrets.JIRA_WEBHOOK_URL }}
+          JIRA_WEBHOOK_TOKEN: ${{ secrets.JIRA_WEBHOOK_TOKEN }}
+          COMMIT_URL:         ${{ steps.commit.outputs.commit_url }}
+        run: |
+          curl --fail-with-body -sS -X POST "$JIRA_WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -H "X-Automation-Webhook-Token: $JIRA_WEBHOOK_TOKEN" \
+            -d "{\"issues\":[\"$ISSUE_KEY\"],\"commit_url\":\"$COMMIT_URL\"}"
